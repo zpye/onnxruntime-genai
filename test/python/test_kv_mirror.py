@@ -37,7 +37,7 @@ CAPACITY = 64
 CHUNK = 4
 
 
-def _build_model(path):
+def _build_model(path, present_length="max_seq"):
     rng = np.random.default_rng(0)
 
     def weight(name, *shape):
@@ -96,6 +96,7 @@ def _build_model(path):
         helper.make_node("MatMul", ["h2", "wo"], ["logits"]),
     ]
     kv_shape = ["batch", KV_HEADS, "max_seq", HEAD_SIZE]
+    present_shape = ["batch", KV_HEADS, present_length, HEAD_SIZE]
     inputs = [
         helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch", "seq"]),
         helper.make_tensor_value_info("attention_mask", TensorProto.INT64, ["batch", "total"]),
@@ -106,8 +107,8 @@ def _build_model(path):
     ]
     outputs = [
         helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", "seq", VOCAB]),
-        helper.make_tensor_value_info("present.0.key", TensorProto.FLOAT, kv_shape),
-        helper.make_tensor_value_info("present.0.value", TensorProto.FLOAT, kv_shape),
+        helper.make_tensor_value_info("present.0.key", TensorProto.FLOAT, present_shape),
+        helper.make_tensor_value_info("present.0.value", TensorProto.FLOAT, present_shape),
         helper.make_tensor_value_info("present.1.conv_state", TensorProto.FLOAT, ["batch", HIDDEN, 1]),
         helper.make_tensor_value_info("present.1.recurrent_state", TensorProto.FLOAT, ["batch", 2, 4, 2]),
     ]
@@ -161,10 +162,7 @@ def _build_model(path):
     (path / "genai_config.json").write_text(json.dumps(config, indent=2))
 
 
-@pytest.fixture(scope="module")
-def model(tmp_path_factory):
-    path = tmp_path_factory.mktemp("kv_handoff_model")
-    _build_model(path)
+def _load_model(path):
     if PROVIDER:
         config_path = path / "genai_config.json"
         config = json.loads(config_path.read_text())
@@ -174,6 +172,22 @@ def model(tmp_path_factory):
         config["model"]["decoder"]["session_options"]["provider_options"] = [{PROVIDER: options}]
         config_path.write_text(json.dumps(config, indent=2))
     return og.Model(str(path))
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    path = tmp_path_factory.mktemp("kv_handoff_model")
+    _build_model(path)
+    return _load_model(path)
+
+
+@pytest.fixture(scope="module")
+def prefill_model(tmp_path_factory):
+    # One forward with an empty past and CHUNK new rows. The AMDGPU GQA lowering
+    # otherwise derives a dynamic present length from the past (zero here).
+    path = tmp_path_factory.mktemp("kv_prefill_model")
+    _build_model(path, present_length=CHUNK)
+    return _load_model(path)
 
 
 PROMPT = [3, 7, 12, 5, 9, 21, 4, 17, 30, 2, 11]
@@ -273,6 +287,103 @@ def test_import_replaces_running_request(model):
     decode.generate_next_token()
     decode.import_state_from_kv_buffer(buffer)
     _assert_same(_decode(decode, DECODE_STEPS), expected)
+
+
+def test_import_rejects_active_mirror_before_replacing_request(model):
+    incoming = og.KvBuffer(model, CAPACITY)
+    _prefill(model, incoming)
+    original = og.KvBuffer(model, CAPACITY)
+    generator = _generator(model)
+    generator.set_kv_mirror(original)
+    # Equal lengths used to let the old mirror coverage pass the export check.
+    prior = [8] * len(PROMPT)
+    generator.append_tokens(prior)
+    with pytest.raises(RuntimeError, match="active KV mirror"):
+        generator.import_state_from_kv_buffer(incoming)
+    np.testing.assert_array_equal(generator.get_sequence(0), prior)
+    generator.export_state_to_kv_buffer(original)
+
+    generator.set_kv_mirror(None)
+    generator.import_state_from_kv_buffer(incoming)
+    generator.export_state_to_kv_buffer(original)
+    decode = _generator(model)
+    decode.import_state_from_kv_buffer(original)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+def test_import_invalidates_previous_snapshot(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    decode = _generator(model)
+    decode.append_tokens([8] * CHUNK)
+    decode.snapshot_state()
+    decode.import_state_from_kv_buffer(buffer)
+    with pytest.raises(RuntimeError, match="without a snapshot"):
+        decode.rewind_to(CHUNK)
+    np.testing.assert_array_equal(decode.get_sequence(0), PROMPT)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+@pytest.mark.parametrize("prior", [[], [3, 6, 7, 8]])
+def test_unsupported_cache_import_preserves_request(prefill_model, prior):
+    buffer = og.KvBuffer(prefill_model, CHUNK)
+    prefill = _generator(prefill_model, max_length=CHUNK)
+    prefill.append_tokens(PROMPT[: CHUNK - 1])
+    prefill.export_state_to_kv_buffer(buffer)
+    params = og.GeneratorParams(prefill_model)
+    params.set_search_options(max_length=CAPACITY, do_sample=False, past_present_share_buffer=False)
+    decode = og.Generator(prefill_model, params)
+    if prior:
+        decode.append_tokens(prior)
+        logits = decode.get_logits().copy()
+    with pytest.raises(RuntimeError, match="not supported by this KV cache"):
+        decode.import_state_from_kv_buffer(buffer)
+    assert decode.token_count() == len(prior)
+    if prior:
+        np.testing.assert_array_equal(decode.get_sequence(0), prior)
+        np.testing.assert_array_equal(decode.get_logits(), logits)
+
+
+def test_adopted_buffer_survives_params_reuse(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    params = og.GeneratorParams(model)
+    params.set_search_options(max_length=CAPACITY, do_sample=False, chunk_size=CHUNK)
+    params.set_kv_buffer(buffer)
+    decode = og.Generator(model, params)
+    params.set_kv_buffer(og.KvBuffer(model, CAPACITY))
+    decode.import_state_from_kv_buffer(buffer)
+    del buffer  # Only the generator now owns the cache backing its OrtValues.
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+def test_mirror_rejects_oversized_prompt_before_running_chunks(model):
+    generator = _generator(model)
+    generator.set_kv_mirror(og.KvBuffer(model, 2 * CHUNK))
+    with pytest.raises(RuntimeError, match="capacity"):
+        generator.append_tokens(PROMPT)
+    assert generator.token_count() == 0
+
+
+@pytest.mark.parametrize("options", [{"batch_size": 2}, {"num_beams": 2}])
+def test_mirror_rejection_does_not_disable_ordinary_generation(model, prefill_model, options):
+    if "num_beams" in options:  # Beam search uses a non-shared cache.
+        model = prefill_model
+    params = og.GeneratorParams(model)
+    params.set_search_options(max_length=CAPACITY, do_sample=False, **options)
+    generator = og.Generator(model, params)
+    with pytest.raises(RuntimeError, match="batch_size 1 and num_beams 1"):
+        generator.set_kv_mirror(og.KvBuffer(model, CAPACITY))
+    generator.append_tokens(PROMPT[:CHUNK] * options.get("batch_size", 1))
+    generator.generate_next_token()
+    assert len(generator.get_next_tokens()) == 2
+
+
+def test_adoption_rejects_buffer_from_another_model(model, tmp_path):
+    _build_model(tmp_path)
+    other = og.Model(str(tmp_path))
+    with pytest.raises(RuntimeError, match="different model"):
+        _generator(model, og.KvBuffer(other, CAPACITY))
 
 
 def test_prefill_continues_after_export(model):

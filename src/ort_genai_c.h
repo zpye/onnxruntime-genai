@@ -884,7 +884,8 @@ OGA_EXPORT void OGA_API_CALL OgaDestroyKvBuffer(OgaKvBuffer* buffer);
 
 /**
  * \brief Decode side, before OgaCreateGenerator: the generator's KV cache is the buffer's regions.
- *        NULL clears it.
+ *        NULL clears it for subsequent generators. Existing generators retain their buffer.
+ *        Caller-provided memory must remain valid for the lifetime of all generators using it.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaGeneratorParams_SetKvBuffer(OgaGeneratorParams* params, OgaKvBuffer* buffer);
 
@@ -905,8 +906,9 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerat
 
 /**
  * \brief Continues the request exported into the buffer, as if this generator had run the tokens
- *        itself. The generator must use the same model as the exporter. Call
- *        OgaGenerator_GenerateNextToken next.
+ *        itself. The generator must use the same model as the exporter. Disable any active KV
+ *        mirror before importing. Import invalidates snapshots from the previous request.
+ *        Call OgaGenerator_GenerateNextToken next.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ImportStateFromKvBuffer(OgaGenerator* generator, OgaKvBuffer* buffer);
 

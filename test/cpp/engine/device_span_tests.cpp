@@ -84,6 +84,12 @@ TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheDecoderKvCacheConfi
   EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
 }
 
+TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeGeneratorParamsKvBuffer) {
+  constexpr uint32_t kVersionOfGeneratorParamsKvBuffer = 29;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfGeneratorParamsKvBuffer);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kVersionOfGeneratorParamsKvBuffer - 1), std::runtime_error);
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();

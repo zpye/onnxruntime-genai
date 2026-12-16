@@ -663,6 +663,7 @@ void AddSessionConfigEntry(const Config& config, OrtSessionOptions& session_opti
 State::State(const GeneratorParams& params, const Model& model, DeviceInterface* session_device)
     : model_{model},
       params_{params.shared_from_this()},
+      kv_buffer_{params.kv_buffer},
       p_session_device_{session_device ? session_device : model.p_device_},
       // p_device_inputs_ was picked for the model's device (e.g. CPU for WebGPU without graph
       // capture), so only a state on that device may use it.
@@ -766,7 +767,7 @@ void State::Run(OrtSession& session, bool graph_capture_this_run, int graph_capt
   }
 
   if (kv_mirror_) {
-    const auto [start, end] = KvMirrorWindow();
+    const auto [start, end] = GetKvHandoff().cache.KvMirrorWindow();
     kv_mirror_->BeforeRun(start, end);
   }
 
@@ -784,11 +785,25 @@ void State::Run(OrtSession& session, bool graph_capture_this_run, int graph_capt
   DumpOutputs();
 }
 
+void KvHandoff::CollectSources(std::vector<KvMirrorSource>& sources) const {
+  cache.CollectKvMirrorSources(sources);
+  if (recurrent) recurrent->CollectKvMirrorSources(sources);
+}
+
+void KvHandoff::PrepareImport(DeviceSpan<int32_t> tokens) const {
+  const int length = static_cast<int>(tokens.size());
+  if (recurrent) recurrent->InvalidateSnapshot();
+  cache.RewindTo(tokens.size());  // Full-length shared cache: set logical length, leave rows intact.
+  if (input_ids) input_ids->UpdateSequenceLengths(tokens, /*reset=*/true);
+  positions.RewindTo(0);
+  positions.Update(tokens, length, length);
+}
+
 void State::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
   kv_mirror_.reset();
   if (!buffer) return;
   std::vector<KvMirrorSource> sources;
-  CollectKvMirrorSources(sources);
+  GetKvHandoff().CollectSources(sources);
   kv_mirror_ = std::make_unique<KvMirror>(*this, std::move(buffer), std::move(sources));
 }
 

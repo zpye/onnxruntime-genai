@@ -265,29 +265,33 @@ void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, si
   }
 }
 
-KvMirror::KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<KvMirrorSource> sources)
-    : state_{state}, buffer_{std::move(buffer)}, sources_{std::move(sources)} {
-  if (sources_.empty()) throw std::runtime_error("SetKvMirror: the generator has no KV cache to mirror");
-  for (const auto& source : sources_) {
-    const auto& region = buffer_->Region(source.name);
+void KvBuffer::ValidateSources(const std::vector<KvMirrorSource>& sources) const {
+  if (sources.size() != regions_.size())
+    throw std::runtime_error("KvBuffer: the generator's cache and state tensors do not match the buffer layout");
+  for (const auto& source : sources) {
+    const auto& region = Region(source.name);
     bool match = region.kind == source.kind;
     if (match && region.kind == KvBufferRegion::Kind::State) {
       match = region.bytes == source.row_bytes;
     } else if (match) {
       const size_t region_heads = static_cast<size_t>(region.shape[1]);
-      match = region_heads == source.heads &&
+      match = region_heads != 0 && region_heads == source.heads &&
               region.bytes / static_cast<size_t>(region.shape[2]) / region_heads == source.row_bytes;
     }
-    if (!match) throw std::runtime_error("SetKvMirror: " + source.name + " does not match the buffer layout");
-    has_state_ = has_state_ || source.kind == KvBufferRegion::Kind::State;
+    if (!match) throw std::runtime_error("KvBuffer: " + source.name + " does not match the buffer layout");
   }
+}
 
+KvMirror::KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<KvMirrorSource> sources)
+    : state_{state}, buffer_{std::move(buffer)}, sources_{std::move(sources)} {
+  buffer_->ValidateSources(sources_);
   table_.assign((sizeof(KvMirrorTableHeader) + sources_.size() * sizeof(KvMirrorEntry)) / sizeof(uint64_t), 0);
   auto* header = Header();
   header->magic = kKvMirrorMagic;
   header->version = kKvMirrorVersion;
   header->entry_count = static_cast<uint32_t>(sources_.size());
   for (size_t i = 0; i < sources_.size(); ++i) {
+    has_state_ = has_state_ || sources_[i].kind == KvBufferRegion::Kind::State;
     Entries()[i].device_base = sources_[i].value->GetTensorMutableRawData();
     Entries()[i].host_base = buffer_->Host() + buffer_->Region(sources_[i].name).offset;
   }
@@ -322,7 +326,7 @@ void KvMirror::BeforeRun(size_t start, size_t end) {
   std::vector<KvMirrorSource> current;
   if (copy_state) {
     // State tensors that swap with their past each step move between runs; take their current addresses.
-    state_.CollectKvMirrorSources(current);
+    state_.GetKvHandoff().CollectSources(current);
     if (current.size() != sources_.size())
       throw std::runtime_error("KV mirror: the generator's cache and state tensors changed");
   }

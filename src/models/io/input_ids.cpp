@@ -47,7 +47,7 @@ void DefaultInputIDs::Add() {
   }
 }
 
-void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
+void DefaultInputIDs::UpdateSequenceLengths(DeviceSpan<int32_t> new_tokens, bool reset) {
   const auto get_unpadded_sequence_length = [](std::span<const int32_t> input_ids, int32_t pad_token_id) {
     for (int32_t i = 0; i < input_ids.size(); i++) {
       if (input_ids[i] == pad_token_id)
@@ -62,9 +62,14 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
       throw std::runtime_error("Batch size must be 1 for current_sequence_length and past_sequence_length inputs");
     }
     auto new_sequence_length = get_unpadded_sequence_length(new_tokens_cpu, model_.config_->model.pad_token_id);
-    *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
-    *past_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
+    auto& current = *current_sequence_length_->GetTensorMutableData<int32_t>();
+    current = (reset ? 0 : current) + new_sequence_length;
+    *past_sequence_length_->GetTensorMutableData<int32_t>() = current - 1;
   }
+}
+
+void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
+  UpdateSequenceLengths(new_tokens, /*reset=*/false);
 
   // For beam search, resize input_ids shape based on new_tokens
   size_t sequence_length = static_cast<size_t>(new_tokens.size()) / state_.params_->BatchBeamSize();

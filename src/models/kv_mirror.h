@@ -74,6 +74,7 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   KvBuffer& operator=(const KvBuffer&) = delete;
 
   const KvBufferRegion& Region(const std::string& name) const;
+  void ValidateSources(const std::vector<KvMirrorSource>& sources) const;
 
   // Tensor over a region, for the decode generator.
   std::unique_ptr<OrtValue> WrapRegion(const std::string& name, std::span<const int64_t> shape,
@@ -144,6 +145,12 @@ struct KvMirrorTableHeader {
   uint32_t flags;  // kKvMirrorMoreChunks
   uint32_t reserved;
 };
+
+// Version 3 wire layout. Only the 64-bit AMDGPU path passes this table to hip-ep.
+static_assert(sizeof(void*) != 8 ||
+              (offsetof(KvMirrorTableHeader, flags) == 16 && sizeof(KvMirrorTableHeader) == 24 &&
+               offsetof(KvMirrorEntry, range) == 16 && offsetof(KvMirrorEntry, copied) == 64 &&
+               sizeof(KvMirrorEntry) == 72));
 
 // The range of `source` that a run writing positions [start, end) changes, for a destination
 // region of `capacity` rows. A state source always gives the whole tensor.

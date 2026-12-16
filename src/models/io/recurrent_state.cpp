@@ -392,6 +392,13 @@ void RecurrentState::ValidateRewindTo(size_t index) const {
   }
 }
 
+void RecurrentState::InvalidateSnapshot() {
+  snapshot_valid_ = false;
+  snapshot_position_ = 0;
+  if (state_update_active_)
+    state_update_active_->GetTensorMutableData<int32_t>()[0] = 0;
+}
+
 void RecurrentState::RewindTo(size_t index) {
   ValidateRewindTo(index);
   if (layer_indices_.empty()) return;
@@ -406,10 +413,7 @@ void RecurrentState::RewindTo(size_t index) {
     return;
   }
   // Full reset to length 0.
-  snapshot_valid_ = false;
-  if (state_update_active_) {
-    state_update_active_->GetTensorMutableData<int32_t>()[0] = 0;
-  }
+  InvalidateSnapshot();
   if (share_buffers_) {
     // Shared buffers: zero in place, addresses stay stable.
     ZeroStates(presents_);

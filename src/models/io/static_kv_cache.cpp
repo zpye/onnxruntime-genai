@@ -374,7 +374,9 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
   }
 
   // A decode generator over a KV handoff buffer uses the buffer's regions as its KV cache.
-  KvBuffer* kv_buffer = state_.params_->kv_buffer.get();
+  KvBuffer* kv_buffer = state_.kv_buffer_.get();
+  if (kv_buffer && &kv_buffer->GetModel() != &model_)
+    throw std::runtime_error("The KV handoff buffer was made for a different model.");
   if (kv_buffer && (!past_present_share_buffer_ || windowed_cache_size_ > 0))
     throw std::runtime_error("A KV handoff buffer needs past_present_share_buffer and a full-length KV cache.");
 

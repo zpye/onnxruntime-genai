@@ -23,6 +23,9 @@ static void CheckHandoff(const Generator& g, const DecodingStrategy* strategy, c
     throw std::runtime_error(std::string(what) + " does not support guidance");
   if (!dynamic_cast<const StandardDecodingStrategy*>(strategy))
     throw std::runtime_error(std::string(what) + " supports standard decoding only");
+  const auto& window = g.model_->config_->model.decoder.sliding_window;
+  if (window && window->slide_inputs)
+    throw std::runtime_error(std::string(what) + " does not support windowed position inputs");
   if (&buffer.GetModel() != g.model_.get())
     throw std::runtime_error(std::string(what) + ": the buffer was made for a different model");
 }
@@ -48,12 +51,12 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
     throw std::runtime_error("ExportStateToKvBuffer: " + std::to_string(length) + " tokens exceed the buffer capacity " +
                              std::to_string(buffer.Capacity()));
   auto logits = search_->GetLogits();
-  if (logits.size() > buffer.LogitsCapacity())
+  if (logits.size() != buffer.LogitsCapacity())
     throw std::runtime_error("ExportStateToKvBuffer: the model's logits have " + std::to_string(logits.size()) +
                              " entries, the buffer holds vocab_size " + std::to_string(buffer.LogitsCapacity()));
 
   std::vector<KvMirrorSource> sources;
-  state_->CollectKvMirrorSources(sources);
+  state_->GetKvHandoff().CollectSources(sources);
   if (auto* mirror = state_->GetKvMirror()) {
     if (&mirror->Buffer() != &buffer)
       throw std::runtime_error("ExportStateToKvBuffer: the generator mirrors into a different buffer");
@@ -68,6 +71,7 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
       CopyKvRows(buffer, StateSources(sources), length, *model_->p_device_kvcache_, true);
   } else {
     // No mirror: copy the KV and state now, in one pass at the end of prefill.
+    buffer.ValidateSources(sources);
     CopyKvRows(buffer, sources, length, *model_->p_device_kvcache_, true);
   }
 
@@ -82,50 +86,62 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
 void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   CheckHandoff(*this, strategy_.get(), buffer, "ImportStateFromKvBuffer");
+  if (state_->GetKvMirror())
+    throw std::runtime_error("ImportStateFromKvBuffer: disable the active KV mirror before replacing the request");
   const size_t length = buffer.ExportedTokens();
   if (length == 0) throw std::runtime_error("ImportStateFromKvBuffer: the buffer holds no exported state");
+  const size_t vocab = buffer.ExportedLogits();
+  if (length > buffer.Capacity() || vocab != buffer.LogitsCapacity())
+    throw std::runtime_error("ImportStateFromKvBuffer: invalid exported token or logit count");
   if (length > static_cast<size_t>(state_->params_->search.max_length))
     throw std::runtime_error("ImportStateFromKvBuffer: " + std::to_string(length) + " tokens exceed max_length " +
                              std::to_string(state_->params_->search.max_length));
+  // Check cache support and layout before priming or replacing a running request.
+  const auto handoff = state_->GetKvHandoff();
+  std::vector<KvMirrorSource> sources;
+  handoff.CollectSources(sources);
+  buffer.ValidateSources(sources);
   const int32_t* tokens = buffer.Tokens();
-  KvBuffer* adopted = state_->params_->kv_buffer.get() == &buffer ? &buffer : nullptr;
 
   // The first run allocates the state buffers and settles one-time setup (extra inputs, the
   // first-update paths of position ids and masks), so run one token on a fresh generator; the
   // import then overwrites everything that run produced.
   if (search_->GetSequenceLength() == 0) {
-    // A generator whose cache is `adopted` would overwrite position 0 of the handed-off KV.
-    std::vector<std::pair<uint8_t*, std::vector<uint8_t>>> saved;
-    if (adopted) {
-      std::vector<KvMirrorSource> sources;
-      state_->CollectKvMirrorSources(sources);
+    // Restore position 0 even if priming throws. The caller can wrap the same
+    // allocation in more than one KvBuffer.
+    struct RestoreRows {
+      std::vector<std::pair<uint8_t*, std::vector<uint8_t>>> rows;
+      ~RestoreRows() {
+        for (auto& [p, bytes] : rows) std::memcpy(p, bytes.data(), bytes.size());
+      }
+    } saved;
+    if (state_->kv_buffer_ && state_->kv_buffer_->Host() == buffer.Host()) {
       for (const auto& source : sources) {
-        if (source.kind == KvBufferRegion::Kind::State) continue;  // Not the generator's tensors
-        const auto range = KvMirrorRangeFor(source, adopted->Capacity(), 0, 1);
-        uint8_t* region = adopted->Host() + adopted->Region(source.name).offset;
+        if (source.kind == KvBufferRegion::Kind::State) continue;
+        const auto range = KvMirrorRangeFor(source, buffer.Capacity(), 0, 1);
+        uint8_t* region = buffer.Host() + buffer.Region(source.name).offset;
         for (uint64_t row = 0; row < range.height; ++row) {
           uint8_t* p = region + range.dst_offset + row * range.dst_pitch;
-          saved.emplace_back(p, std::vector<uint8_t>(p, p + range.width));
+          saved.rows.emplace_back(p, std::vector<uint8_t>(p, p + range.width));
         }
       }
     }
     int32_t first = tokens[0];
     AppendTokens(cpu_span<const int32_t>{&first, 1});
-    for (auto& [p, bytes] : saved) std::memcpy(p, bytes.data(), bytes.size());
+    // Recurrent buffers can swap during a forward.
+    sources.clear();
+    handoff.CollectSources(sources);
   }
 
   search_->RewindTo(0);
   auto tokens_device = AllocateInputIdsOnDevice(cpu_span<const int32_t>{tokens, length});
   search_->AppendTokens(tokens_device);
-  state_->PrepareImport(tokens_device);
+  handoff.PrepareImport(tokens_device);
 
-  // CopyKvRows skips the cache tensors that are the buffer's own regions (`adopted`); the state
+  // CopyKvRows skips the cache tensors that are the buffer's own regions; the state
   // is always copied into the generator's tensors.
-  std::vector<KvMirrorSource> sources;
-  state_->CollectKvMirrorSources(sources);
   CopyKvRows(buffer, sources, length, *model_->p_device_kvcache_, false);
 
-  const size_t vocab = buffer.ExportedLogits();
   auto logits = state_->params_->p_device->Allocate<float>(vocab);
   std::memcpy(logits.CpuSpan().data(), buffer.Logits(), vocab * sizeof(float));
   logits.CopyCpuToDevice();

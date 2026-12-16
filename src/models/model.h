@@ -24,7 +24,22 @@ struct MultiModalProcessor;
 struct KvBuffer;
 struct KvMirror;
 struct KvMirrorSource;
+struct KeyValueCache;
+struct RecurrentState;
+struct DefaultInputIDs;
 class ThreadPool;
+
+// The decoder components that belong to one request, shared by decoder-only
+// models and the text path of a multimodal pipeline.
+struct KvHandoff {
+  KeyValueCache& cache;
+  PositionInputs& positions;
+  RecurrentState* recurrent;
+  DefaultInputIDs* input_ids;
+
+  void CollectSources(std::vector<KvMirrorSource>& sources) const;
+  void PrepareImport(DeviceSpan<int32_t> tokens) const;
+};
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
 void CheckResult(extError_t error);
@@ -87,26 +102,10 @@ struct State {
   // e.g. the MTP self-speculative head). Default no-op.
   virtual void SetHiddenStates(OrtValue* hidden_states) { (void)hidden_states; }
 
-  // Request handoff between generators (prefill and decode on different devices). PrepareImport
-  // rebuilds the inputs that follow from the tokens alone (position ids, attention mask) as if
-  // `tokens` had been run; it requires a state that has already run once.
-  virtual void PrepareImport(DeviceSpan<int32_t> tokens) {
-    (void)tokens;
-    throw std::runtime_error("State transfer is not supported for this model type.");
-  }
-
-  // KV handoff through a KvBuffer (models/kv_mirror.h). SetKvMirror copies the KV rows each run
-  // writes into `buffer`, and the recurrent and conv state in the last run of a prompt
-  // (null turns it off). CollectKvMirrorSources lists the cache and state tensors a KvBuffer
-  // holds, and throws for state a handoff cannot carry; KvMirrorWindow is the positions
-  // [first, second) the next run writes.
+  // Validate support before changing the request. A pipeline delegates to its decoder.
   virtual void SetKvMirror(std::shared_ptr<KvBuffer> buffer);
   virtual KvMirror* GetKvMirror();
-  virtual void CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) {
-    (void)sources;
-    throw std::runtime_error("KV handoff buffers are not supported for this model type.");
-  }
-  virtual std::pair<size_t, size_t> KvMirrorWindow() const {
+  virtual KvHandoff GetKvHandoff() {
     throw std::runtime_error("KV handoff buffers are not supported for this model type.");
   }
 
@@ -134,6 +133,8 @@ struct State {
   const Model& model_;
   bool session_terminated_{};
   std::shared_ptr<const GeneratorParams> params_;
+  // Wrapped cache tensors borrow this allocation even if the caller reuses params.
+  const std::shared_ptr<KvBuffer> kv_buffer_;
 
   // Devices to allocate this state's tensors from. They mirror Model::p_device_ /
   // Model::p_device_inputs_ unless this state drives a sub-model session (vision, speech,
