@@ -645,6 +645,27 @@ void DecoderState::RewindTo(size_t index) {
     indexer_cache_->RewindTo(index);
 }
 
+void DecoderState::CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) {
+  if (!kv_cache_)
+    throw std::runtime_error("KV handoff buffers need a KV cache");
+  if (ple_state_ || indexer_cache_)
+    throw std::runtime_error("KV handoff buffers do not support per-layer embeddings or indexer caches");
+  kv_cache_->CollectKvMirrorSources(sources);
+  if (recurrent_state_) recurrent_state_->CollectKvMirrorSources(sources);
+}
+
+std::pair<size_t, size_t> DecoderState::KvMirrorWindow() const {
+  if (!kv_cache_)
+    throw std::runtime_error("KV handoff buffers need a KV cache");
+  return kv_cache_->KvMirrorWindow();
+}
+
+void DecoderState::PrepareImport(DeviceSpan<int32_t> tokens) {
+  const int length = static_cast<int>(tokens.size());
+  position_inputs_->RewindTo(0);
+  position_inputs_->Update(tokens, length, length);
+}
+
 void DecoderState::SnapshotState(size_t position) {
   if (recurrent_state_)
     recurrent_state_->Snapshot(position);
@@ -925,6 +946,24 @@ void MultiModalPipelineState::RewindTo(size_t index) {
     num_image_tokens_ = 0;
     num_audio_tokens_ = 0;
   }
+}
+
+void MultiModalPipelineState::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
+  if (buffer && (num_images_ != 0 || num_audio_tokens_ != 0))
+    throw std::runtime_error("KV handoff buffers support text-only requests");
+  decoder_state_->SetKvMirror(std::move(buffer));
+}
+
+void MultiModalPipelineState::CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) {
+  if (num_images_ != 0 || num_audio_tokens_ != 0)
+    throw std::runtime_error("KV handoff buffers support text-only requests");
+  if (engram_state_)
+    throw std::runtime_error("KV handoff buffers do not support engram state");
+  decoder_state_->CollectKvMirrorSources(sources);
+}
+
+void MultiModalPipelineState::PrepareImport(DeviceSpan<int32_t> tokens) {
+  decoder_state_->PrepareImport(tokens);
 }
 
 void MultiModalPipelineState::SnapshotState(size_t position) {

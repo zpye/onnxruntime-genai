@@ -21,6 +21,9 @@ namespace Generators {
 
 struct Tokenizer;
 struct MultiModalProcessor;
+struct KvBuffer;
+struct KvMirror;
+struct KvMirrorSource;
 class ThreadPool;
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
@@ -83,6 +86,30 @@ struct State {
   // Stage a hidden_states input value for the next Run (models with a hidden_states input,
   // e.g. the MTP self-speculative head). Default no-op.
   virtual void SetHiddenStates(OrtValue* hidden_states) { (void)hidden_states; }
+
+  // Request handoff between generators (prefill and decode on different devices). PrepareImport
+  // rebuilds the inputs that follow from the tokens alone (position ids, attention mask) as if
+  // `tokens` had been run; it requires a state that has already run once.
+  virtual void PrepareImport(DeviceSpan<int32_t> tokens) {
+    (void)tokens;
+    throw std::runtime_error("State transfer is not supported for this model type.");
+  }
+
+  // KV handoff through a KvBuffer (models/kv_mirror.h). SetKvMirror copies the KV rows each run
+  // writes into `buffer`, and the recurrent and conv state in the last run of a prompt
+  // (null turns it off). CollectKvMirrorSources lists the cache and state tensors a KvBuffer
+  // holds, and throws for state a handoff cannot carry; KvMirrorWindow is the positions
+  // [first, second) the next run writes.
+  virtual void SetKvMirror(std::shared_ptr<KvBuffer> buffer);
+  virtual KvMirror* GetKvMirror();
+  virtual void CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) {
+    (void)sources;
+    throw std::runtime_error("KV handoff buffers are not supported for this model type.");
+  }
+  virtual std::pair<size_t, size_t> KvMirrorWindow() const {
+    throw std::runtime_error("KV handoff buffers are not supported for this model type.");
+  }
+
   virtual OrtValue* GetRotaryPositionIds() { return nullptr; }
   virtual void SetRotaryPositionIds(OrtValue* positions) { (void)positions; }
 
@@ -128,6 +155,7 @@ struct State {
   bool first_run_{true};
 
   std::unique_ptr<OrtRunOptions> run_options_;
+  std::unique_ptr<KvMirror> kv_mirror_;
 
  private:
   // Capture identity includes input length, execution variant, and active adapters.

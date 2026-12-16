@@ -602,7 +602,34 @@ struct OgaGeneratorParams : OgaAbstract {
     return value;
   }
 
+  void SetKvBuffer(OgaKvBuffer& buffer) {
+    OgaCheckResult(OgaGeneratorParams_SetKvBuffer(this, &buffer));
+  }
+
   static void operator delete(void* p) { OgaDestroyGeneratorParams(reinterpret_cast<OgaGeneratorParams*>(p)); }
+};
+
+struct OgaKvBuffer : OgaAbstract {
+  static size_t Size(const OgaModel& model, size_t capacity) {
+    size_t out;
+    OgaCheckResult(OgaModel_GetKvBufferSize(&model, capacity, &out));
+    return out;
+  }
+
+  static std::unique_ptr<OgaKvBuffer> Create(const OgaModel& model, size_t capacity) {
+    OgaKvBuffer* p;
+    OgaCheckResult(OgaCreateKvBuffer(&model, capacity, &p));
+    return std::unique_ptr<OgaKvBuffer>(p);
+  }
+
+  static std::unique_ptr<OgaKvBuffer> Create(const OgaModel& model, size_t capacity, void* host, void* device,
+                                             size_t bytes) {
+    OgaKvBuffer* p;
+    OgaCheckResult(OgaCreateKvBufferFromMemory(&model, capacity, host, device, bytes, &p));
+    return std::unique_ptr<OgaKvBuffer>(p);
+  }
+
+  static void operator delete(void* p) { OgaDestroyKvBuffer(reinterpret_cast<OgaKvBuffer*>(p)); }
 };
 
 struct OgaGenerator : OgaAbstract {
@@ -672,6 +699,18 @@ struct OgaGenerator : OgaAbstract {
 
   void SnapshotState() {
     OgaCheckResult(OgaGenerator_SnapshotState(this));
+  }
+
+  void SetKvMirror(OgaKvBuffer* buffer) {
+    OgaCheckResult(OgaGenerator_SetKvMirror(this, buffer));
+  }
+
+  void ExportStateTo(OgaKvBuffer& buffer) {
+    OgaCheckResult(OgaGenerator_ExportStateToKvBuffer(this, &buffer));
+  }
+
+  void ImportStateFrom(OgaKvBuffer& buffer) {
+    OgaCheckResult(OgaGenerator_ImportStateFromKvBuffer(this, &buffer));
   }
 
   void SetHiddenStates(OgaTensor& hidden_states) {

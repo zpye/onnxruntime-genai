@@ -77,6 +77,7 @@ typedef struct OgaNamedTensors OgaNamedTensors;
 typedef struct OgaMultiModalProcessor OgaMultiModalProcessor;
 typedef struct OgaAudios OgaAudios;
 typedef struct OgaStringArray OgaStringArray;
+typedef struct OgaKvBuffer OgaKvBuffer;
 typedef struct OgaAdapters OgaAdapters;
 typedef struct OgaEngine OgaEngine;
 typedef struct OgaEngineCapabilities OgaEngineCapabilities;
@@ -851,6 +852,63 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_RewindTo(OgaGenerator* generator
  * \return OgaResult containing the error message if the snapshot failed.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SnapshotState(OgaGenerator* generator);
+
+/**
+ * \brief KV handoff buffer: host memory mapped into the device, laid out like a decode generator's
+ *        KV cache at `capacity` tokens, followed by room for the rest of the request
+ *        state. A prefill generator copies its KV rows into it while it runs (OgaGenerator_SetKvMirror)
+ *        and a decode generator created with OgaGeneratorParams_SetKvBuffer reads them in place, so
+ *        the handoff after prefill only moves the small remaining state.
+ * \param[in] model The model both generators use.
+ * \param[in] capacity Tokens the buffer holds; the decode generator's max_length must equal it.
+ * \param[out] out The size in bytes.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaModel_GetKvBufferSize(const OgaModel* model, size_t capacity, size_t* out);
+
+/**
+ * \brief Creates a KV handoff buffer from the device's host-accessible (pinned, device-mapped) memory.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateKvBuffer(const OgaModel* model, size_t capacity, OgaKvBuffer** out);
+
+/**
+ * \brief Creates a KV handoff buffer over caller memory of at least OgaModel_GetKvBufferSize bytes, e.g. a
+ *        mapping shared between processes and registered with the device in this process.
+ * \param[in] host_ptr The memory's host address.
+ * \param[in] device_ptr The memory's device address; NULL when it equals host_ptr.
+ * \param[in] bytes The size of the memory.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateKvBufferFromMemory(const OgaModel* model, size_t capacity, void* host_ptr,
+                                                               void* device_ptr, size_t bytes, OgaKvBuffer** out);
+
+OGA_EXPORT void OGA_API_CALL OgaDestroyKvBuffer(OgaKvBuffer* buffer);
+
+/**
+ * \brief Decode side, before OgaCreateGenerator: the generator's KV cache is the buffer's regions.
+ *        NULL clears it.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaGeneratorParams_SetKvBuffer(OgaGeneratorParams* params, OgaKvBuffer* buffer);
+
+/**
+ * \brief Prefill side, before appending the prompt: copy the KV rows each run writes into the buffer
+ *        while the run executes. NULL turns it off. On the AMDGPU provider, create the model with the
+ *        provider option kv_mirror=1.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* generator, OgaKvBuffer* buffer);
+
+/**
+ * \brief Writes the request state other than the KV (tokens, pending logits, recurrent and conv state)
+ *        into the buffer. Without a mirror, the KV is copied into the buffer here too. Valid after
+ *        OgaGenerator_AppendTokens*, while the next-token logits are pending (batch size 1, no beam
+ *        search, no guidance, standard decoding).
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerator* generator, OgaKvBuffer* buffer);
+
+/**
+ * \brief Continues the request exported into the buffer, as if this generator had run the tokens
+ *        itself. The generator must use the same model as the exporter. Call
+ *        OgaGenerator_GenerateNextToken next.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ImportStateFromKvBuffer(OgaGenerator* generator, OgaKvBuffer* buffer);
 
 /**
  * \brief Stages a hidden_states tensor as the model's hidden_states input for the next step.

@@ -436,6 +436,10 @@ struct PyGenerator {
     generator_->SnapshotState();
   }
 
+  void SetKvMirror(OgaKvBuffer* buffer) { generator_->SetKvMirror(buffer); }
+  void ExportStateToKvBuffer(OgaKvBuffer& buffer) { generator_->ExportStateTo(buffer); }
+  void ImportStateFromKvBuffer(OgaKvBuffer& buffer) { generator_->ImportStateFrom(buffer); }
+
   void SetHiddenStates(pybind11::array& hidden_states) {
     hidden_states_holder_ = ToOgaTensor(hidden_states, /*copy*/ true);
     generator_->SetHiddenStates(*hidden_states_holder_);
@@ -615,7 +619,22 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("set_guidance", &PyGeneratorParams::SetGuidance,
            pybind11::arg("type"), pybind11::arg("data"),
            pybind11::arg("enable_ff_tokens") = false)
-      .def("get_search_options", &PyGeneratorParams::GetSearchOptions);
+      .def("get_search_options", &PyGeneratorParams::GetSearchOptions)
+      .def(
+          "set_kv_buffer", [](PyGeneratorParams& params, OgaKvBuffer& buffer) { params.params_->SetKvBuffer(buffer); },
+          "Decode side of a KV handoff: the generator's KV cache is this buffer (max_length must equal its capacity)");
+
+  pybind11::class_<OgaKvBuffer>(m, "KvBuffer")
+      .def(pybind11::init([](const OgaModel& model, size_t capacity) { return OgaKvBuffer::Create(model, capacity); }))
+      .def_static("size", [](const OgaModel& model, size_t capacity) { return OgaKvBuffer::Size(model, capacity); })
+      .def_static(
+          "from_memory",
+          [](const OgaModel& model, size_t capacity, uintptr_t host_ptr, uintptr_t device_ptr, size_t nbytes) {
+            return OgaKvBuffer::Create(model, capacity, reinterpret_cast<void*>(host_ptr),
+                                       reinterpret_cast<void*>(device_ptr), nbytes);
+          },
+          pybind11::arg("model"), pybind11::arg("capacity"), pybind11::arg("host_ptr"), pybind11::arg("device_ptr") = 0,
+          pybind11::arg("nbytes"));
 
   pybind11::class_<PyASRPostProcessorTimestampRecord>(m, "ASRPostProcessorTimestampRecord")
       .def_property_readonly("text", [](const PyASRPostProcessorTimestampRecord& record) { return record.Get().GetText(); })
@@ -830,6 +849,9 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("generate_next_token", &PyGenerator::GenerateNextToken)
       .def("rewind_to", &PyGenerator::RewindTo)
       .def("snapshot_state", &PyGenerator::SnapshotState)
+      .def("set_kv_mirror", &PyGenerator::SetKvMirror, pybind11::arg("buffer").none(true))
+      .def("export_state_to_kv_buffer", &PyGenerator::ExportStateToKvBuffer)
+      .def("import_state_from_kv_buffer", &PyGenerator::ImportStateFromKvBuffer)
       .def("set_hidden_states", &PyGenerator::SetHiddenStates)
       .def("get_next_tokens", &PyGenerator::GetNextTokens)
       .def("get_sequence", &PyGenerator::GetSequence)

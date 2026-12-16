@@ -41,6 +41,7 @@
 #include "../tracing.h"
 #include "../engine/kv_cache_plan.h"
 #include "model.h"
+#include "kv_mirror.h"
 #include "threadpool.h"
 #include "runtime_profiles.h"
 #include "model_package.h"
@@ -764,6 +765,11 @@ void State::Run(OrtSession& session, bool graph_capture_this_run, int graph_capt
     run_options_->AddConfigEntry("disable_synchronize_execution_providers", "1");
   }
 
+  if (kv_mirror_) {
+    const auto [start, end] = KvMirrorWindow();
+    kv_mirror_->BeforeRun(start, end);
+  }
+
   if (binding) {
     session.Run(run_options_.get(), *binding);
     binding->SynchronizeOutputs();
@@ -771,11 +777,22 @@ void State::Run(OrtSession& session, bool graph_capture_this_run, int graph_capt
     session.Run(run_options_.get(), input_names_.data(), inputs_.data(), input_names_.size(),
                 output_names_.data(), outputs_.data(), output_names_.size());
   }
+  if (kv_mirror_) kv_mirror_->AfterRun();
 
   extra_outputs_.RegisterOutputs();
 
   DumpOutputs();
 }
+
+void State::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
+  kv_mirror_.reset();
+  if (!buffer) return;
+  std::vector<KvMirrorSource> sources;
+  CollectKvMirrorSources(sources);
+  kv_mirror_ = std::make_unique<KvMirror>(*this, std::move(buffer), std::move(sources));
+}
+
+KvMirror* State::GetKvMirror() { return kv_mirror_.get(); }
 
 void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* value) {
   if (strcmp(key, "terminate_session") == 0) {

@@ -78,6 +78,7 @@ DeviceInterface& DeviceForTensor(const OrtValue& value, DeviceInterface& device)
 
 // OgaSequences are a vector of int32 vectors
 using TokenSequences = std::vector<std::vector<int32_t>>;
+struct KvBuffer;
 
 std::string to_string(DeviceType device_type);
 DeviceInterface* GetDeviceInterface(DeviceType type);
@@ -121,6 +122,9 @@ struct GeneratorParams : std::enable_shared_from_this<GeneratorParams>, LeakChec
   // Determines if past_present_share_buffer is actually enabled based on config and runtime conditions
   // Returns true only if config option is true AND (num_beams == 1 OR model is Whisper)
   bool IsPastPresentShareBufferEnabled(const std::string& model_type) const;
+
+  // Decode side of a KV handoff: the generator's KV cache is this buffer's regions.
+  std::shared_ptr<KvBuffer> kv_buffer;
 };
 
 class TokenOutputs;
@@ -155,6 +159,18 @@ struct Generator : LeakChecked<Generator> {
   void PrepareForSetLogits();
   void SetRuntimeOption(const char* key, const char* value);
   bool IsSessionTerminated() const;
+
+  // Request handoff through a KvBuffer (models/kv_mirror.h), e.g. prefill and decode in different
+  // processes. SetKvMirror (prefill side, before the prompt) copies the KV rows of every run into
+  // the buffer while it runs; null turns it off. ExportStateToKvBuffer is valid after
+  // AppendTokens, while the next-token logits are pending: it writes the tokens and those logits
+  // into the buffer, and whatever KV and state the mirror has not copied (all of it, in one pass,
+  // when no mirror is set). ImportStateFromKvBuffer makes a generator of the same model continue
+  // as if it had run the tokens itself; one created with GeneratorParams::kv_buffer reads the KV
+  // in place.
+  void SetKvMirror(std::shared_ptr<KvBuffer> buffer);
+  void ExportStateToKvBuffer(KvBuffer& buffer);
+  void ImportStateFromKvBuffer(KvBuffer& buffer);
   void LogAdapterActivated() { generation_telemetry_.LogAdapterActivated(); }
 
   DeviceSpan<int32_t> GetSequence(size_t index) const;

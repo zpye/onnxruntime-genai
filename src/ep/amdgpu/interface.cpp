@@ -317,7 +317,33 @@ struct InterfaceImpl : DeviceInterface {
 
   void Synchronize() override {}
 
+  // `device` may point inside an allocation: the hip-ep allocator returns real device addresses,
+  // which ORT's copy accepts at any offset.
+  void CopyDeviceToHost(void* host, const void* device, size_t bytes) override {
+    CopyBytes(host, false, device, true, bytes);
+  }
+
+  void CopyHostToDevice(void* device, const void* host, size_t bytes) override {
+    CopyBytes(device, true, host, false, bytes);
+  }
+
  private:
+  void CopyBytes(void* dst, bool dst_on_device, const void* src, bool src_on_device, size_t bytes) {
+    if (!ort_memory_info_)
+      throw std::runtime_error("AMDGPU allocator not initialized");
+    if (bytes == 0) return;
+    int64_t shape_val = static_cast<int64_t>(bytes);
+    std::span<const int64_t> shape{&shape_val, 1};
+    auto cpu_mem_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+    auto src_tensor = OrtValue::CreateTensor(src_on_device ? *ort_memory_info_ : *cpu_mem_info, const_cast<void*>(src),
+                                             bytes, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    auto dst_tensor = OrtValue::CreateTensor(dst_on_device ? *ort_memory_info_ : *cpu_mem_info, dst, bytes, shape,
+                                             ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    const std::vector<const OrtValue*> src_ptrs = {src_tensor.get()};
+    const std::vector<OrtValue*> dst_ptrs = {dst_tensor.get()};
+    GetOrtEnv().CopyTensors(src_ptrs, dst_ptrs, nullptr);
+  }
+
   Ort::Allocator* ort_allocator_{};
   const OrtMemoryInfo* ort_memory_info_{};
   // Host-accessible allocator, set by InitDeviceAllocators when the EP advertises one.

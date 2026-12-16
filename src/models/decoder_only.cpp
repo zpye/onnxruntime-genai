@@ -322,6 +322,28 @@ void DecoderOnly_State::RewindTo(size_t index) {
     indexer_cache_->RewindTo(index);
 }
 
+void DecoderOnly_State::CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) {
+  if (!kv_cache_)
+    throw std::runtime_error("KV handoff buffers need a KV cache");
+  if (ple_state_ || indexer_cache_ || engram_state_)
+    throw std::runtime_error(
+        "KV handoff buffers do not support per-layer embeddings, indexer caches or engram state");
+  kv_cache_->CollectKvMirrorSources(sources);
+  if (recurrent_state_) recurrent_state_->CollectKvMirrorSources(sources);
+}
+
+std::pair<size_t, size_t> DecoderOnly_State::KvMirrorWindow() const {
+  if (!kv_cache_)
+    throw std::runtime_error("KV handoff buffers need a KV cache");
+  return kv_cache_->KvMirrorWindow();
+}
+
+void DecoderOnly_State::PrepareImport(DeviceSpan<int32_t> tokens) {
+  const int length = static_cast<int>(tokens.size());
+  position_inputs_->RewindTo(0);
+  position_inputs_->Update(tokens, length, length);
+}
+
 void DecoderOnly_State::SnapshotState(size_t position) {
   if (engram_state_) engram_state_->SnapshotState(position);
   if (recurrent_state_)

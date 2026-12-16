@@ -58,6 +58,9 @@ struct DecoderOnly_State : State {
   void ValidateRewindTo(size_t index) const override;
 
   void SnapshotState(size_t position) override;
+  void PrepareImport(DeviceSpan<int32_t> tokens) override;
+  void CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) override;
+  std::pair<size_t, size_t> KvMirrorWindow() const override;
 
   bool HasCroppableRecurrentState() const override;
   bool CropRequiresSnapshot() const override {

@@ -18,6 +18,7 @@
 #include "sequences.h"
 #include "models/env_utils.h"
 #include "models/model.h"
+#include "models/kv_mirror.h"
 #include "models/model_type.h"
 #include "models/decoder_only.h"
 #include "models/io/kv_cache.h"
@@ -997,6 +998,7 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
     next_tokens = search_->GetSequence(0);
     next_tokens.CopyDeviceToCpu();
   }
+  if (auto* mirror = state_->GetKvMirror()) mirror->SetTargetLength(static_cast<size_t>(length));
 
   auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
                        : state_->Run(length, next_tokens, search_->GetNextIndices());
